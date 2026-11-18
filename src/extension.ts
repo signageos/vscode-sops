@@ -111,10 +111,17 @@ toggleStatusBarItem.tooltip = 'Toggle between original and decrypted file by SOP
 
 type IFileFormat = 'yaml' | 'json' | 'ini' | 'dotenv' | 'plaintext' | 'binary';
 
+// Language ids which are not SOPS formats themselves, but SOPS stores such files as `binary`
+// (JSON document with the whole file content encrypted in the `data` key).
+const BINARY_LANGUAGE_IDS = ['terraform-vars']; // *.tfvars (HashiCorp Terraform extension)
+
 function getSupportedFileFormat(languageId: string, fileName: string): IFileFormat | null {
 	debug('getSupportedFileFormat', languageId, fileName);
 	if (['yaml', 'json', 'ini', 'dotenv', 'plaintext', 'binary'].includes(languageId)) {
 		return languageId as IFileFormat;
+	}
+	if (BINARY_LANGUAGE_IDS.includes(languageId)) {
+		return 'binary';
 	}
 
 	const associations: { [pattern: string]: string } = vscode.workspace.getConfiguration('files').get('associations') ?? {};
@@ -149,7 +156,7 @@ async function handleFile(document: vscode.TextDocument, fileFormat: IFileFormat
 			};
 			await vscode.window.withProgress(progressOptions, async (progress) => {
 				progress.report({ message: `Decrypting "${document.fileName}" SOPS file` });
-				await ensureOpenDecryptedFile(document.uri, document.languageId as IFileFormat);
+				await ensureOpenDecryptedFile(document.uri, fileFormat);
 			});
 		}
 	}
