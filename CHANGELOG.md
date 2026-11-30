@@ -5,6 +5,8 @@ All notable changes to the "vscode-sops" extension will be documented in this fi
 Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how to structure this file.
 
 ## [Unreleased]
+### Fixed
+- Clean up decrypted temporary files when the last editor tab closes on VS Code 1.67 and later, without mistaking non-text focus for tab closure. Earlier versions defer ambiguous cleanup until document disposal or an unrelated text switch.
 
 ## [0.9.4]
 ### Fixed
