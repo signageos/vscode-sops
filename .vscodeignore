@@ -3,6 +3,7 @@
 out/test/**
 src/**
 .gitignore
+.gitlab-ci.yml
 vsc-extension-quickstart.md
 **/tsconfig.json
 **/.eslintrc.json

@@ -9,7 +9,7 @@ const closeAll = 'workbench.action.closeAllEditors';
 const supportsTabCloseEvents = 'tabGroups' in vscode.window;
 
 async function waitFor(condition: () => boolean | Promise<boolean>, message: string) {
-	const deadline = Date.now() + 5000;
+	const deadline = Date.now() + (process.env.CI ? 30000 : 5000);
 	while (!await condition()) {
 		assert.ok(Date.now() < deadline, message);
 		await new Promise(resolve => setTimeout(resolve, 20));
@@ -22,7 +22,7 @@ async function open(file: string) {
 }
 
 suite('Decrypted temporary file cleanup', function () {
-	this.timeout(15000);
+	this.timeout(process.env.CI ? 120000 : 15000);
 	let directory: string;
 
 	suiteSetup(async () => {
