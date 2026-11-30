@@ -1,0 +1,97 @@
+stages: [build, deploy]
+
+include:
+  - project: signageos/infra/gitlab-ci
+    ref: f928054eff4a2a96da92b3d380b98d4c39ef6f37
+    file: /templates/workflow-branch-mr-pipeline-switch.yml
+  - project: signageos/infra/gitlab-ci
+    ref: f928054eff4a2a96da92b3d380b98d4c39ef6f37
+    file: /templates/ts-general-tests.yml
+    inputs:
+      disable-checktypes: true
+      disable-prettier: true
+      disable-vulnerability-checks: true
+
+# SOPS uses npm rather than the shared runtime/Compose build.
+.release:stable-tag:
+  rules:
+    - if: &stable_tag '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_TAG =~ /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/'
+
+build:package:
+  stage: build
+  extends: .test:general
+  needs: []
+  image: node:22.18.0-bookworm
+  tags: [xlarge]
+  timeout: 15m
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_TAG == null'
+    - if: *stable_tag
+  artifacts:
+    name: "$CI_PROJECT_NAME-$CI_COMMIT_SHORT_SHA"
+    when: on_success
+    expire_in: 1 week
+    paths: [signageos-vscode-sops.vsix]
+    reports: null
+  script:
+    - |
+      if [ -n "${CI_COMMIT_TAG:-}" ]; then
+        if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
+          git fetch --no-tags --unshallow origin "$CI_DEFAULT_BRANCH"
+        else
+          git fetch --no-tags origin "$CI_DEFAULT_BRANCH"
+        fi
+        git merge-base --is-ancestor HEAD FETCH_HEAD
+        node -e 'const version = require("./package.json").version;
+          const lock = require("./package-lock.json");
+          if (process.env.CI_COMMIT_TAG !== `v${version}` || lock.version !== version || lock.packages[""].version !== version) {
+            throw new Error("Release tag, package manifest, and lockfile versions must match");
+          }'
+      fi
+    - apt-get update -qq
+    - apt-get install -y --no-install-recommends xvfb xauth libgtk-3-0 libnss3 libasound2 libgbm1 libxss1
+    - |
+      work=$(mktemp -d)
+      trap 'rm -rf "$work"' EXIT
+      git archive --format=tar -o "$work/source.tar" HEAD
+      tar -xf "$work/source.tar" -C "$work"
+      rm "$work/source.tar"
+      chown -R node:node "$work"
+      # Use a clean checkout and run unprivileged so the permission-denied test runs.
+      (
+        cd "$work"
+        runuser -u node -- env -i PATH="$PATH" HOME=/home/node CI=true bash -ec '
+          npm ci --ignore-scripts --registry=https://registry.npmjs.org
+          xvfb-run -a npm test
+          npm run vscode:package -- --out "$PWD/signageos-vscode-sops.vsix"
+        '
+      )
+      cp "$work/signageos-vscode-sops.vsix" .
+
+.publish:extension:
+  extends: .release:stable-tag
+  stage: deploy
+  image: node:22.18.0-bookworm
+  tags: [deploynew]
+  interruptible: false
+  retry: 0
+  variables:
+    GIT_STRATEGY: empty
+  needs:
+    - job: build:package
+      artifacts: true
+
+publish:vsce:
+  extends: .publish:extension
+  script:
+    - ': "${VSCE_PAT:?Configure a protected Marketplace publisher token}"'
+    - env -i PATH="$PATH" HOME="$HOME" npm install --global --ignore-scripts --registry=https://registry.npmjs.org @vscode/vsce@4.1.1
+    - env -u OVSX_PAT vsce publish --packagePath signageos-vscode-sops.vsix
+
+publish:ovsx:
+  extends: .publish:extension
+  script:
+    - ': "${OVSX_PAT:?Configure a protected Open VSX publisher token}"'
+    - env -i PATH="$PATH" HOME="$HOME" npm install --global --ignore-scripts --registry=https://registry.npmjs.org ovsx@1.4.0
+    - env -u VSCE_PAT ovsx publish --packagePath signageos-vscode-sops.vsix

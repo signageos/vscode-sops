@@ -127,7 +127,9 @@ function getSupportedFileFormat(languageId: string, fileName: string): IFileForm
 	return null;
 }
 
-async function handleFile(document: vscode.TextDocument, fileFormat: IFileFormat) {
+type WithDecryptedFile = (uri: vscode.Uri, open: () => Promise<void>) => Promise<void>;
+
+async function handleFile(document: vscode.TextDocument, fileFormat: IFileFormat, withDecryptedFile: WithDecryptedFile) {
 	debug('handleFile', document, fileFormat);
 	if (!isDecryptedFile(document.uri)) {
 		const fileContent = await getFileContent(document.uri);
@@ -147,7 +149,8 @@ async function handleFile(document: vscode.TextDocument, fileFormat: IFileFormat
 			};
 			await vscode.window.withProgress(progressOptions, async (progress) => {
 				progress.report({ message: `Decrypting "${document.fileName}" SOPS file` });
-				await ensureOpenDecryptedFile(document.uri, document.languageId as IFileFormat);
+				const decrypted = getDecryptedFileUri(document.uri);
+				await withDecryptedFile(decrypted, () => ensureOpenDecryptedFile(document.uri, document.languageId as IFileFormat));
 			});
 		}
 	}
@@ -160,7 +163,7 @@ function isSopsEncryptedData(fileData: ParsedObject) {
 	);
 }
 
-async function handleSaveFile(document: vscode.TextDocument, fileFormat: IFileFormat) {
+async function handleSaveFile(document: vscode.TextDocument, fileFormat: IFileFormat, withDecryptedFile: WithDecryptedFile) {
 	debug('handleSaveFile', document, fileFormat);
 	const decryptedUri = document.uri;
 	const progressOptions: vscode.ProgressOptions = {
@@ -178,7 +181,7 @@ async function handleSaveFile(document: vscode.TextDocument, fileFormat: IFileFo
 		await vscode.window.withProgress(progressOptions, async (progress) => {
 			progress.report({ message: `Trying encrypting new "${decryptedUri.path}" SOPS file` });
 			await tryCreateEncryptedFile(decryptedUri, fileFormat);
-			await handleFile(document, fileFormat);
+			await handleFile(document, fileFormat, withDecryptedFile);
 		});
 	}
 }
@@ -293,10 +296,17 @@ async function openFile(uri: vscode.Uri) {
 	}
 }
 
-async function closeAndDeleteFile(uri: vscode.Uri) {
-	// TODO close file first
-	if (await fileExists(uri)) {
+function isFileNotFound(error: unknown) {
+	return error instanceof vscode.FileSystemError && error.code === 'FileNotFound';
+}
+
+async function deleteDecryptedFile(uri: vscode.Uri) {
+	try {
 		await vscode.workspace.fs.delete(uri);
+	} catch (error: unknown) {
+		if (!isFileNotFound(error)) {
+			throw error;
+		}
 	}
 }
 
@@ -510,7 +520,10 @@ async function fileExists(uri: vscode.Uri) {
 		await vscode.workspace.fs.stat(uri);
 		return true;
 	} catch (error: unknown) {
-		return false;
+		if (isFileNotFound(error)) {
+			return false;
+		}
+		throw error;
 	}
 }
 
@@ -652,14 +665,6 @@ function getEncryptedFileUri(decryptedUri: vscode.Uri): vscode.Uri | null {
 	}) : null;
 }
 
-async function isSecretPairMember(uri: vscode.Uri) {
-	if (isDecryptedFile(uri) || await fileExists(getDecryptedFileUri(uri))) {
-		return true;
-	} else {
-		return false;
-	}
-}
-
 function wait(timeoutMs: number) {
 	return new Promise((resolve) => setTimeout(resolve, timeoutMs));
 }
@@ -668,62 +673,177 @@ function normalizeCrossPlatformPath(filePath: string) {
 	return filePath.replace(/\\/g, "/");
 }
 
+// The stable tab API was added in VS Code 1.67; keep the 1.50 engine floor.
+interface TabGroups {
+	readonly all: readonly { readonly tabs: readonly { readonly input: unknown }[] }[];
+	readonly onDidChangeTabs: vscode.Event<{ readonly closed: readonly unknown[] }>;
+}
+
+function hasTabGroups(window: typeof vscode.window): window is typeof vscode.window & { readonly tabGroups: TabGroups } {
+	return 'tabGroups' in window;
+}
+
+function tabUsesUri(input: unknown, key: string) {
+	if (!input || typeof input !== 'object') {
+		return false;
+	}
+	return ['uri', 'original', 'modified'].some(property => {
+		const uri: unknown = Reflect.get(input, property);
+		return uri instanceof vscode.Uri && uri.toString() === key;
+	});
+}
+
 export function activate(context: vscode.ExtensionContext) {
 	debug('SOPS activated');
 
-	let lastActiveEditor: vscode.TextEditor | undefined;
-	const decryptedFileUris: vscode.Uri[] = [];
+	const window = vscode.window;
+	const tabGroups = hasTabGroups(window) ? window.tabGroups : undefined;
+	const decryptedFiles = new Map<string, { uri: vscode.Uri }>();
+	let editorChange = 0;
+	let pendingCleanup = Promise.resolve();
+	const deleting = new Map<string, Promise<void>>();
+	const opening = new Map<string, Promise<void>>();
+	const deferredCleanup = new Set<string>();
 
-	async function syncStatusBar() {
-		debug('syncing status bar');
-
-		if (lastActiveEditor) {
-			if (isDecryptedFile(lastActiveEditor.document.uri)) {
-				toggleStatusBarItem.text = getToggleBarText('encrypted');
-				debug('showing status bar for decrypted file', lastActiveEditor.document.uri.path);
-				toggleStatusBarItem.show();
-				return;
+	const withDecryptedFile: WithDecryptedFile = async (uri, open) => {
+		const key = uri.toString();
+		const previous = opening.get(key) ?? deleting.get(key);
+		const pending = (previous?.catch(() => {}) ?? Promise.resolve()).then(async () => {
+			await open();
+			if (isDocumentOpen(key) && decryptedFiles.has(key)) {
+				track(uri);
 			}
-			const decryptedFileUri = getDecryptedFileUri(lastActiveEditor.document.uri);
-			if (decryptedFileUri && await fileExists(decryptedFileUri)) {
-				toggleStatusBarItem.text = getToggleBarText('decrypted');
-				debug('showing status bar for encrypted file', lastActiveEditor.document.uri.path);
-				toggleStatusBarItem.show();
-				return;
+		});
+		opening.set(key, pending);
+		try {
+			await pending;
+		} finally {
+			if (opening.get(key) === pending) {
+				opening.delete(key);
+				if (deferredCleanup.delete(key) && isEnabled(context)) {
+					void cleanupForEditor(window.activeTextEditor?.document.uri, editorChange, key).catch((error: unknown) => {
+						debug('Cannot resume SOPS cleanup', uri.path, error);
+					});
+				}
 			}
 		}
-		debug('hiding status bar');
-		toggleStatusBarItem.hide();
+	};
+
+	function track(uri: vscode.Uri) {
+		decryptedFiles.set(uri.toString(), { uri });
+	}
+
+	function isDocumentOpen(key: string) {
+		return vscode.workspace.textDocuments.some(document => !document.isClosed && document.uri.toString() === key);
+	}
+
+	function keepOpenTab(key: string) {
+		// Older hosts cannot tell a hidden tab from a closed but still loaded document.
+		return tabGroups
+			? tabGroups.all.some(group => group.tabs.some(tab => tabUsesUri(tab.input, key)))
+			: isDocumentOpen(key);
+	}
+
+	async function cleanupDecryptedFiles(change: number, keep: (key: string) => boolean, only?: string) {
+		const snapshot = only === undefined ? new Map(decryptedFiles) : new Map<string, { uri: vscode.Uri }>();
+		if (only !== undefined) {
+			const entry = decryptedFiles.get(only);
+			if (entry) {
+				snapshot.set(only, entry);
+			}
+		}
+		pendingCleanup = pendingCleanup.then(async () => {
+			for (const [key, entry] of snapshot) {
+				if (change !== editorChange) {
+					break;
+				}
+				if (decryptedFiles.get(key) !== entry || keep(key)) {
+					continue;
+				}
+				if (opening.has(key)) {
+					deferredCleanup.add(key);
+					continue;
+				}
+				try {
+					const deletion = deleteDecryptedFile(entry.uri);
+					deleting.set(key, deletion);
+					await deletion;
+					// Do not untrack a URI registered again while deletion was in flight.
+					if (decryptedFiles.get(key) === entry) {
+						decryptedFiles.delete(key);
+					}
+				} catch (error: unknown) {
+					debug('Cannot delete decrypted file', entry.uri.path, error);
+					void vscode.window.showErrorMessage(`Could not delete decrypted SOPS file ${entry.uri.path}: ${error instanceof Error ? error.message : error}`);
+				} finally {
+					deleting.delete(key);
+				}
+			}
+		});
+		await pendingCleanup;
+	}
+
+	async function cleanupForEditor(uri: vscode.Uri | undefined, change: number, only?: string) {
+		const focusChanged = () => only !== undefined && window.activeTextEditor?.document.uri.toString() !== uri?.toString();
+		if (!uri) {
+			await cleanupDecryptedFiles(change, key => focusChanged() || keepOpenTab(key), only);
+		} else if (!isDecryptedFile(uri)) {
+			const candidate = getDecryptedFileUri(uri);
+			let paired = false;
+			let statFailed = false;
+			try {
+				paired = await fileExists(candidate);
+			} catch (error: unknown) {
+				statFailed = true;
+				debug('Cannot check SOPS pair', candidate.path, error);
+			}
+			if (!paired && change === editorChange) {
+				await cleanupDecryptedFiles(change, key => focusChanged() || (statFailed && key === candidate.toString()), only);
+			}
+		}
+	}
+
+	async function syncStatusBar(uri: vscode.Uri | undefined, change: number) {
+		let toggleTo: 'encrypted' | 'decrypted' | undefined;
+		if (uri && isDecryptedFile(uri)) {
+			toggleTo = 'encrypted';
+		} else if (uri && await fileExists(getDecryptedFileUri(uri))) {
+			toggleTo = 'decrypted';
+		}
+		if (change !== editorChange) {
+			return;
+		}
+		if (toggleTo) {
+			toggleStatusBarItem.text = getToggleBarText(toggleTo);
+			toggleStatusBarItem.show();
+		} else {
+			toggleStatusBarItem.hide();
+		}
 	}
 
 	const toggleOriginalFile = async () => {
 		debug(`command ${Command.TOGGLE_ORIGINAL_FILE} executed`);
-		if (!isEnabled(context)) {
+		const editor = vscode.window.activeTextEditor;
+		if (!editor || !isEnabled(context)) {
 			return;
 		}
 
-		if (lastActiveEditor) {
-			let fileUriToOpen: vscode.Uri | undefined;
-			debug('command toggle current uri', lastActiveEditor.document.uri);
-
-			const encryptedFileUri = getEncryptedFileUri(lastActiveEditor.document.uri);
-			debug('command encrypted file uri', encryptedFileUri);
-			if (encryptedFileUri && await fileExists(encryptedFileUri)) {
-				debug('command encrypted file exists', encryptedFileUri.path);
-				fileUriToOpen = encryptedFileUri;
+		const uri = editor.document.uri;
+		const encrypted = getEncryptedFileUri(uri);
+		if (encrypted) {
+			if (await fileExists(encrypted)) {
+				await openFile(encrypted);
 			}
-
-			const decryptedFileUri = getDecryptedFileUri(lastActiveEditor.document.uri);
-			debug('command decrypted file uri', decryptedFileUri);
-			if (decryptedFileUri && await fileExists(decryptedFileUri)) {
-				debug('command decrypted file exists', decryptedFileUri.path);
-				fileUriToOpen = decryptedFileUri;
-			}
-
-			if (fileUriToOpen) {
-				await openFile(fileUriToOpen);
-			}
+			return;
 		}
+
+		const decrypted = getDecryptedFileUri(uri);
+		await withDecryptedFile(decrypted, async () => {
+			// Recheck after any dispatched delete. Don't reopen a stale buffer for a missing file.
+			if (await fileExists(decrypted) && await openFile(decrypted)) {
+				track(decrypted);
+			}
+		});
 	};
 
 	const onActiveEditorChanged = async (editor: vscode.TextEditor | undefined) => {
@@ -732,42 +852,49 @@ export function activate(context: vscode.ExtensionContext) {
 			return;
 		}
 
-		if (editor) {
-			const document = editor.document;
-			if (isDecryptedFile(document.uri)) {
-				decryptedFileUris.push(document.uri);
-			}
-
-			if (!await isSecretPairMember(document.uri)) {
-				for (const decryptedFileUri of decryptedFileUris) {
-					try {
-						await closeAndDeleteFile(decryptedFileUri);
-					} catch (error: unknown) {
-						debug('Cannot close file', document.fileName, error);
-						vscode.window.showErrorMessage(`Could not delete decrypted SOPS file ${editor?.document.fileName}: ${error instanceof Error ? error.message : error}`);
-					}
-				}
-				decryptedFileUris.splice(0, decryptedFileUris.length);
-			}
-
-			try {
-				if (!document.isUntitled) {
-					const fileFormat = getSupportedFileFormat(document.languageId, document.fileName);
-					if (fileFormat && !await fileExists(getDecryptedFileUri(document.uri))) {
-						await handleFile(document, fileFormat);
-					}
-				}
-			} catch (error: unknown) {
-				debug('Cannot parse file', document.fileName, error);
-				if (!(error instanceof ParseError)) {
-					vscode.window.showErrorMessage(`Could not decrypt SOPS file ${document.fileName}: ${error instanceof Error ? error.message : error}`);
-				}
-			}
-
-			lastActiveEditor = editor;
+		const change = ++editorChange;
+		const document = editor?.document;
+		if (document && isDecryptedFile(document.uri)) {
+			track(document.uri);
 		}
 
-		await syncStatusBar();
+		try {
+			if (!document || !isDecryptedFile(document.uri)) {
+				await cleanupForEditor(document?.uri, change);
+			}
+
+			if (change !== editorChange) {
+				return;
+			}
+			if (document && !document.isUntitled) {
+				const fileFormat = getSupportedFileFormat(document.languageId, document.fileName);
+				if (fileFormat && !await fileExists(getDecryptedFileUri(document.uri)) && change === editorChange) {
+					await handleFile(document, fileFormat, withDecryptedFile);
+				}
+			}
+		} catch (error: unknown) {
+			debug('Cannot parse file', document?.fileName, error);
+			if (!(error instanceof ParseError) && change === editorChange) {
+				void vscode.window.showErrorMessage(`Could not decrypt SOPS file ${document?.fileName}: ${error instanceof Error ? error.message : error}`);
+			}
+		}
+
+		if (change === editorChange) {
+			try {
+				await syncStatusBar(document?.uri, change);
+			} catch (error: unknown) {
+				debug('Cannot check SOPS status', document?.fileName, error);
+				if (change === editorChange) {
+					toggleStatusBarItem.hide();
+				}
+			}
+		}
+	};
+
+	const cleanupWithoutActiveEditor = () => {
+		if (!vscode.window.activeTextEditor && isEnabled(context)) {
+			void cleanupDecryptedFiles(editorChange, keepOpenTab);
+		}
 	};
 
 	const onTextDocumentSaved = async (document: vscode.TextDocument) => {
@@ -779,7 +906,7 @@ export function activate(context: vscode.ExtensionContext) {
 			debug('save document language', document.languageId);
 			const fileFormat = getSupportedFileFormat(document.languageId, document.fileName);
 			if (fileFormat) {
-				await handleSaveFile(document, fileFormat);
+				await handleSaveFile(document, fileFormat, withDecryptedFile);
 			}
 		} catch (error: unknown) {
 			debug('Cannot encrypt file', document.fileName, error);
@@ -807,9 +934,18 @@ export function activate(context: vscode.ExtensionContext) {
 				debug('enabling subscriptions');
 
 				activeDisposables.push(
-					vscode.commands.registerTextEditorCommand(Command.TOGGLE_ORIGINAL_FILE, toggleOriginalFile),
+					vscode.commands.registerCommand(Command.TOGGLE_ORIGINAL_FILE, toggleOriginalFile),
 					vscode.window.onDidChangeActiveTextEditor(onActiveEditorChanged),
 					vscode.workspace.onDidSaveTextDocument(onTextDocumentSaved),
+					tabGroups ? tabGroups.onDidChangeTabs(event => {
+						if (event.closed.length) {
+							cleanupWithoutActiveEditor();
+						}
+					}) : vscode.workspace.onDidCloseTextDocument(document => {
+						if (document.isClosed) {
+							cleanupWithoutActiveEditor();
+						}
+					}),
 					vscode.commands.registerCommand(Command.INFO_COMMAND, printInfo),
 					vscode.commands.registerCommand(Command.ENABLE_BETA, createSetBeta(true)),
 					vscode.commands.registerCommand(Command.DISABLE_BETA, createSetBeta(false)),
