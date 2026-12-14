@@ -109,6 +109,35 @@ suite('Decrypted temporary file cleanup', function () {
 		assert.strictEqual(await fs.readFile(original, 'utf8'), 'dummy encrypted original');
 	});
 
+	test('deletes the decrypted file when its background tab closes', async function () {
+		if (!supportsTabCloseEvents) {
+			this.skip();
+		}
+		const original = await fixture('original.md', 'dummy encrypted original');
+		const decrypted = await fixture('.decrypted~original.md');
+		await open(decrypted);
+		await open(original);
+		// tabGroups is missing from the 1.50 typings.
+		const { tabGroups } = vscode.window as any;
+		const tab = tabGroups.all[0].tabs.find((t: any) => t.input.uri.fsPath === decrypted);
+		await tabGroups.close(tab);
+		assert.strictEqual(vscode.window.activeTextEditor?.document.uri.fsPath, original);
+		await waitFor(async () => !await fs.pathExists(decrypted), 'Closed decrypted tab was not deleted');
+		assert.strictEqual(await fs.readFile(original, 'utf8'), 'dummy encrypted original');
+	});
+
+	test('keeps a preview decrypted file when toggling', async () => {
+		const original = await fixture('original.md', 'dummy encrypted original');
+		const decrypted = await fixture('.decrypted~original.md');
+		await vscode.window.showTextDocument(vscode.Uri.file(decrypted), { preview: true });
+		await vscode.commands.executeCommand(toggleCommand);
+		await waitFor(() => vscode.window.activeTextEditor?.document.uri.fsPath === original, 'Toggle did not open original');
+		await new Promise(resolve => setTimeout(resolve, 250));
+		assert.ok(await fs.pathExists(decrypted), 'Toggle deleted the decrypted file');
+		await vscode.commands.executeCommand(toggleCommand);
+		await waitFor(() => vscode.window.activeTextEditor?.document.uri.fsPath === decrypted, 'Toggle did not return to decrypted file');
+	});
+
 	test('keeps the decrypted file on webview focus and cleans up on a confirmed close or unrelated switch', async () => {
 		const decrypted = await fixture('.decrypted~webview.md');
 		await open(decrypted);

@@ -284,9 +284,9 @@ function isFileOpen(uri: vscode.Uri) {
 	return vscode.window.visibleTextEditors.some((editor) => editor.document.uri.path === uri.path);
 }
 
-async function openFile(uri: vscode.Uri) {
+async function openFile(uri: vscode.Uri, options?: vscode.TextDocumentShowOptions) {
 	try {
-		return await vscode.window.showTextDocument(uri);
+		return await vscode.window.showTextDocument(uri, options);
 	} catch (error: unknown) {
 		if (error instanceof Error && error.message.includes('Detail: File seems to be binary and cannot be opened as text')) {
 			vscode.window.showWarningMessage(`File seems to be binary and cannot be opened as text: ${uri.path}`);
@@ -748,7 +748,7 @@ export function activate(context: vscode.ExtensionContext) {
 			: isDocumentOpen(key);
 	}
 
-	async function cleanupDecryptedFiles(change: number, keep: (key: string) => boolean, only?: string) {
+	async function cleanupDecryptedFiles(change: number | undefined, keep: (key: string) => boolean, only?: string) {
 		const snapshot = only === undefined ? new Map(decryptedFiles) : new Map<string, { uri: vscode.Uri }>();
 		if (only !== undefined) {
 			const entry = decryptedFiles.get(only);
@@ -758,7 +758,7 @@ export function activate(context: vscode.ExtensionContext) {
 		}
 		pendingCleanup = pendingCleanup.then(async () => {
 			for (const [key, entry] of snapshot) {
-				if (change !== editorChange) {
+				if (change !== undefined && change !== editorChange) {
 					break;
 				}
 				if (decryptedFiles.get(key) !== entry || keep(key)) {
@@ -839,7 +839,8 @@ export function activate(context: vscode.ExtensionContext) {
 		const encrypted = getEncryptedFileUri(uri);
 		if (encrypted) {
 			if (await fileExists(encrypted)) {
-				await openFile(encrypted);
+				// A preview tab would replace the decrypted one, and closing that deletes the file.
+				await openFile(encrypted, { preview: false });
 			}
 			return;
 		}
@@ -941,8 +942,8 @@ export function activate(context: vscode.ExtensionContext) {
 					vscode.window.onDidChangeActiveTextEditor(onActiveEditorChanged),
 					vscode.workspace.onDidSaveTextDocument(onTextDocumentSaved),
 					tabGroups ? tabGroups.onDidChangeTabs(event => {
-						if (event.closed.length) {
-							cleanupWithoutActiveEditor();
+						if (event.closed.length && isEnabled(context)) {
+							void cleanupDecryptedFiles(undefined, keepOpenTab);
 						}
 					}) : vscode.workspace.onDidCloseTextDocument(document => {
 						if (document.isClosed) {
