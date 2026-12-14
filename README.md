@@ -71,6 +71,14 @@ to see the git diff in decrypted format.
 ## Known Issues
 See https://github.com/signageos/vscode-sops/issues
 
+## GitLab releases
+
+GitLab CI compiles, lints, runs VS Code Extension Host tests, and packages a VSIX in `build:package`. To try an MR build, download its artifact and use **Extensions: Install from VSIX**.
+
+For a stable release, independently confirm the version is unused in GitLab, the Marketplace, and Open VSX. Merge the version bump in `package.json` and both version fields in `package-lock.json`, with the changelog. Then run `release:tag-new-version` from the successful protected `master` push pipeline. The job tags that exact commit without changing `master`. It refuses versions through `0.9.4`, which was already published despite the missing GitLab tag.
+
+The job needs a masked, protected `CI_REPOSITORY_PUSH_TOKEN` with GitLab API access, permission to read tag protection and create the protected tag, and a protected tag rule named `v*` or matching the exact tag. The resulting protected stable tag pipeline checks the version and ancestry, rebuilds and tests the VSIX, and gives that same artifact to both registry jobs. They require masked, protected `VSCE_PAT` and `OVSX_PAT`. Check both jobs: one registry can succeed while the other fails.
+
 ## Release Notes
 
 See https://github.com/signageos/vscode-sops/blob/master/CHANGELOG.md file.

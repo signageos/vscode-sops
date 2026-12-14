@@ -1,16 +1,20 @@
-stages: [build, deploy]
+stages: [build, release, deploy]
 
 include:
   - project: signageos/infra/gitlab-ci
-    ref: f928054eff4a2a96da92b3d380b98d4c39ef6f37
+    ref: master
     file: /templates/workflow-branch-mr-pipeline-switch.yml
   - project: signageos/infra/gitlab-ci
-    ref: f928054eff4a2a96da92b3d380b98d4c39ef6f37
+    ref: master
     file: /templates/ts-general-tests.yml
     inputs:
       disable-checktypes: true
       disable-prettier: true
       disable-vulnerability-checks: true
+
+  - project: signageos/infra/gitlab-ci
+    ref: master
+    file: /templates/release.yml
 
 # SOPS uses npm rather than the shared runtime/Compose build.
 .release:stable-tag:
@@ -100,3 +104,18 @@ publish:ovsx:
     - ': "${OVSX_PAT:?Configure a protected Open VSX publisher token}"'
     - env -i PATH="$PATH" HOME="$HOME" npm install --global --ignore-scripts --registry=https://registry.npmjs.org ovsx@1.4.0
     - env -u VSCE_PAT ovsx publish --packagePath signageos-vscode-sops.vsix
+
+release:tag-new-version:
+  extends: .release:tag-new-version
+  image: node:22.18.0-bookworm
+  retry: 0
+  resource_group: stable-release
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_TAG == null'
+      when: manual
+      allow_failure: true
+  needs:
+    - job: build:package
+      artifacts: false
+  script:
+    - node tools/release-tag.cjs

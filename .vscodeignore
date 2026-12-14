@@ -12,3 +12,4 @@ vsc-extension-quickstart.md
 test/**/*
 .decrypted~*
 .env
+tools/release-tag.cjs
