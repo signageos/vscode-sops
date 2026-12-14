@@ -26,6 +26,7 @@ This extension works with binaries `sops / age / ...` installed via [aquaproj/aq
 ## Extension Settings
 * `sops.enable`: enable/disable this extension (default: true)
 * `sops.beta`: enable/disable beta release without reloading VSCode or enabling/disabling extensions (default: false)
+* `sops.format`: Override input/output format with `json`, `yaml`, `dotenv`, `ini`, or `binary` (default: `auto`). Auto prefers known filenames, then language IDs, then binary. Existing `.env.*` files encrypted by SOPS as binary stay binary; dotenv-encrypted files stay dotenv. JSONC/JSON5 language modes use SOPS JSON, not comment/JSON5 syntax; YAML language variants use YAML, properties use INI, and plain text uses binary.
 * `sops.binPath`: Path to SOPS binary (default: executables from `$PATH`)
 * `sops.configPath`: Path (absolute or relative) to the configuration for this extension (empty: defaults to `.sopsrc` in root of project) See [Config file](#config-file) section.
 * `sops.defaults.awsProfile`: Default AWS profile name which will be used for sops command `--aws-profile` (empty: defaults to environment variable `$AWS_PROFILE`)
@@ -69,6 +70,14 @@ to see the git diff in decrypted format.
 
 ## Known Issues
 See https://github.com/signageos/vscode-sops/issues
+
+## GitLab releases
+
+GitLab CI compiles, lints, runs VS Code Extension Host tests, and packages a VSIX in `build:package`. To try an MR build, download its artifact and use **Extensions: Install from VSIX**.
+
+For a stable release, independently confirm the version is unused in GitLab, the Marketplace, and Open VSX. Merge the version bump in `package.json` and both version fields in `package-lock.json`, with the changelog. Then run `release:tag-new-version` from the successful protected `master` push pipeline. The job tags that exact commit without changing `master`. It refuses versions through `0.9.4`, which was already published despite the missing GitLab tag.
+
+The job needs a masked, protected `CI_REPOSITORY_PUSH_TOKEN` with GitLab API access, permission to read tag protection and create the protected tag, and a protected tag rule named `v*` or matching the exact tag. The resulting protected stable tag pipeline checks the version and ancestry, rebuilds and tests the VSIX, and gives that same artifact to both registry jobs. They require masked, protected `VSCE_PAT` and `OVSX_PAT`. Check both jobs: one registry can succeed while the other fails.
 
 ## Release Notes
 

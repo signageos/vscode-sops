@@ -1,16 +1,20 @@
-stages: [build, deploy]
+stages: [build, release, deploy]
 
 include:
   - project: signageos/infra/gitlab-ci
-    ref: f928054eff4a2a96da92b3d380b98d4c39ef6f37
+    ref: master
     file: /templates/workflow-branch-mr-pipeline-switch.yml
   - project: signageos/infra/gitlab-ci
-    ref: f928054eff4a2a96da92b3d380b98d4c39ef6f37
+    ref: master
     file: /templates/ts-general-tests.yml
     inputs:
       disable-checktypes: true
       disable-prettier: true
       disable-vulnerability-checks: true
+
+  - project: signageos/infra/gitlab-ci
+    ref: master
+    file: /templates/release.yml
 
 # SOPS uses npm rather than the shared runtime/Compose build.
 .release:stable-tag:
@@ -50,24 +54,29 @@ build:package:
           }'
       fi
     - apt-get update -qq
-    - apt-get install -y --no-install-recommends xvfb xauth libgtk-3-0 libnss3 libasound2 libgbm1 libxss1
+    - apt-get install -y --no-install-recommends xvfb xauth libgtk-3-0 libnss3 libasound2 libgbm1 libxss1 age
     - |
       work=$(mktemp -d)
       trap 'rm -rf "$work"' EXIT
+      env -i PATH="$PATH" curl -fsSL --retry 2 -o "$work/sops" https://github.com/getsops/sops/releases/download/v3.10.2/sops-v3.10.2.linux.amd64
+      printf '%s  %s\n' 79b0f844237bd4b0446e4dc884dbc1765fc7dedc3968f743d5949c6f2e701739 "$work/sops" | sha256sum -c -
+      chmod 755 "$work/sops"
+      mkdir "$work/source"
       git archive --format=tar -o "$work/source.tar" HEAD
-      tar -xf "$work/source.tar" -C "$work"
+      tar -xf "$work/source.tar" -C "$work/source"
       rm "$work/source.tar"
-      chown -R node:node "$work"
+      chmod 755 "$work"
+      chown -R node:node "$work/source"
       # Use a clean checkout and run unprivileged so the permission-denied test runs.
       (
-        cd "$work"
-        runuser -u node -- env -i PATH="$PATH" HOME=/home/node CI=true bash -ec '
+        cd "$work/source"
+        runuser -u node -- env -i PATH="$PATH" HOME=/home/node CI=true VSCODE_SOPS_TEST_BIN="$work/sops" bash -ec '
           npm ci --ignore-scripts --registry=https://registry.npmjs.org
           xvfb-run -a npm test
           npm run vscode:package -- --out "$PWD/signageos-vscode-sops.vsix"
         '
       )
-      cp "$work/signageos-vscode-sops.vsix" .
+      cp "$work/source/signageos-vscode-sops.vsix" .
 
 .publish:extension:
   extends: .release:stable-tag
@@ -95,3 +104,18 @@ publish:ovsx:
     - ': "${OVSX_PAT:?Configure a protected Open VSX publisher token}"'
     - env -i PATH="$PATH" HOME="$HOME" npm install --global --ignore-scripts --registry=https://registry.npmjs.org ovsx@1.4.0
     - env -u VSCE_PAT ovsx publish --packagePath signageos-vscode-sops.vsix
+
+release:tag-new-version:
+  extends: .release:tag-new-version
+  image: node:22.18.0-bookworm
+  retry: 0
+  resource_group: stable-release
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_TAG == null'
+      when: manual
+      allow_failure: true
+  needs:
+    - job: build:package
+      artifacts: false
+  script:
+    - node tools/release-tag.cjs

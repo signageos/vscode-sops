@@ -7,9 +7,9 @@ import * as INI from 'ini';
 import * as DotEnv from './dotenv';
 import * as path from 'path';
 import * as crypto from 'crypto';
-import * as minimatch from 'minimatch';
 import * as Debug from 'debug';
 import { TextEncoder, TextDecoder } from 'text-encoding';
+import { detectFileFormat, IFileFormat } from './fileFormat';
 
 const DEBUG_NAMESPACE = '@signageos/vscode-sops';
 function enableDebug() {
@@ -36,6 +36,7 @@ enum ConfigName {
 	enabled = 'enabled',
 	beta = 'beta',
 	creationEnabled = 'creationEnabled',
+	format = 'format',
 	binPath = 'binPath',
 	defaultAwsProfile = 'defaults.awsProfile',
 	defaultGcpCredentialsPath = 'defaults.gcpCredentialsPath',
@@ -107,36 +108,28 @@ toggleStatusBarItem.command = Command.TOGGLE_ORIGINAL_FILE;
 toggleStatusBarItem.text = getToggleBarText();
 toggleStatusBarItem.tooltip = 'Toggle between original and decrypted file by SOPS';
 
-type IFileFormat = 'yaml' | 'json' | 'ini' | 'dotenv' | 'plaintext' | 'binary';
-
-function getSupportedFileFormat(languageId: string, fileName: string): IFileFormat | null {
-	debug('getSupportedFileFormat', languageId, fileName);
-	if (['yaml', 'json', 'ini', 'dotenv', 'plaintext', 'binary'].includes(languageId)) {
-		return languageId as IFileFormat;
-	}
-
-	const associations: { [pattern: string]: string } = vscode.workspace.getConfiguration('files').get('associations') ?? {};
-	for (var pattern in associations) {
-		const associationFileFormat = associations[pattern];
-		debug('getSupportedFileFormat association', pattern, associationFileFormat);
-		if (minimatch(path.basename(fileName), pattern) && associationFileFormat === languageId) {
-			return 'plaintext'; // When the file association is changed, use original file format as plaintext
-		}
-	}
-
-	return null;
+function getSupportedFileFormat(document: vscode.TextDocument, encryptedContent?: string): IFileFormat {
+	return detectFileFormat({
+		fileName: document.fileName,
+		languageId: document.languageId,
+		configuredFormat: vscode.workspace.getConfiguration(CONFIG_BASE_SECTION, document.uri).get(ConfigName.format),
+		encryptedContent,
+	});
 }
+
+// Retain the original format even when the generated editor has a different language mode.
+const decryptedFormats = new WeakMap<vscode.TextDocument, IFileFormat>();
 
 type WithDecryptedFile = (uri: vscode.Uri, open: () => Promise<void>) => Promise<void>;
 
-async function handleFile(document: vscode.TextDocument, fileFormat: IFileFormat, withDecryptedFile: WithDecryptedFile) {
-	debug('handleFile', document, fileFormat);
+async function handleFile(document: vscode.TextDocument, withDecryptedFile: WithDecryptedFile) {
 	if (!isDecryptedFile(document.uri)) {
 		const fileContent = await getFileContent(document.uri);
 		if (!fileContent) {
 			debug('skip empty files', document.uri);
 			return;
 		}
+		const fileFormat = getSupportedFileFormat(document, fileContent);
 		const parser = getParser(fileFormat);
 		let fileData = parser(fileContent);
 		debug('File content', fileData);
@@ -150,7 +143,7 @@ async function handleFile(document: vscode.TextDocument, fileFormat: IFileFormat
 			await vscode.window.withProgress(progressOptions, async (progress) => {
 				progress.report({ message: `Decrypting "${document.fileName}" SOPS file` });
 				const decrypted = getDecryptedFileUri(document.uri);
-				await withDecryptedFile(decrypted, () => ensureOpenDecryptedFile(document.uri, document.languageId as IFileFormat));
+				await withDecryptedFile(decrypted, () => ensureOpenDecryptedFile(document.uri, fileFormat));
 			});
 		}
 	}
@@ -163,8 +156,7 @@ function isSopsEncryptedData(fileData: ParsedObject) {
 	);
 }
 
-async function handleSaveFile(document: vscode.TextDocument, fileFormat: IFileFormat, withDecryptedFile: WithDecryptedFile) {
-	debug('handleSaveFile', document, fileFormat);
+async function handleSaveFile(document: vscode.TextDocument, withDecryptedFile: WithDecryptedFile, failedSaves: Set<string>) {
 	const decryptedUri = document.uri;
 	const progressOptions: vscode.ProgressOptions = {
 		location: vscode.ProgressLocation.Notification,
@@ -173,15 +165,21 @@ async function handleSaveFile(document: vscode.TextDocument, fileFormat: IFileFo
 	if (encryptedUri) {
 		debug('Encrypted filename', encryptedUri.path);
 		debug('Encrypted uri', encryptedUri);
-		await vscode.window.withProgress(progressOptions, async (progress) => {
-			progress.report({ message: `Encrypting "${encryptedUri.path}" SOPS file` });
-			await overrideEncryptedFile(decryptedUri, encryptedUri, fileFormat);
+		await withDecryptedFile(decryptedUri, async () => {
+			const key = decryptedUri.toString();
+			failedSaves.add(key);
+			await vscode.window.withProgress(progressOptions, async (progress) => {
+				progress.report({ message: `Encrypting "${encryptedUri.path}" SOPS file` });
+				const fileFormat = decryptedFormats.get(document) ?? getSupportedFileFormat(document, await getFileContent(encryptedUri));
+				await overrideEncryptedFile(decryptedUri, encryptedUri, fileFormat);
+			});
+			failedSaves.delete(key);
 		});
 	} else if (vscode.workspace.getConfiguration(CONFIG_BASE_SECTION).get(ConfigName.creationEnabled)) {
 		await vscode.window.withProgress(progressOptions, async (progress) => {
 			progress.report({ message: `Trying encrypting new "${decryptedUri.path}" SOPS file` });
-			await tryCreateEncryptedFile(decryptedUri, fileFormat);
-			await handleFile(document, fileFormat, withDecryptedFile);
+			await tryCreateEncryptedFile(decryptedUri, getSupportedFileFormat(document));
+			await handleFile(document, withDecryptedFile);
 		});
 	}
 }
@@ -239,7 +237,6 @@ function getParser(fileFormat: IFileFormat): (encoded: string) => ParsedObject |
 				case 'json': return JSON.parse(content);
 				case 'ini': return INI.parse(content);
 				case 'dotenv': return DotEnv.parse(content);
-				case 'plaintext': return JSON.parse(content);
 				case 'binary': return JSON.parse(content);
 			}
 		} catch (error: unknown) {
@@ -276,7 +273,10 @@ async function ensureOpenDecryptedFile(encryptedUri: vscode.Uri, fileFormat: IFi
 		}
 	}
 	if (!isFileOpen(decryptedUri)) {
-		await openFile(decryptedUri);
+		const editor = await openFile(decryptedUri);
+		if (editor) {
+			decryptedFormats.set(editor.document, fileFormat);
+		}
 	}
 }
 
@@ -422,6 +422,9 @@ async function getEncryptedFileContent(uri: vscode.Uri, originalEncryptedUri: vs
 		);
 		if (encryptProcess.error) {
 			throw encryptProcess.error;
+		}
+		if (encryptProcess.status !== 0) {
+			throw new Error(`Could not encrypt file: ${uri.path}, ${encryptProcess.stderr.toString()}`);
 		}
 		if (encryptProcess.stderr.toString()) {
 			console.warn(encryptProcess.stderr.toString());
@@ -704,6 +707,7 @@ export function activate(context: vscode.ExtensionContext) {
 	const deleting = new Map<string, Promise<void>>();
 	const opening = new Map<string, Promise<void>>();
 	const deferredCleanup = new Set<string>();
+	const failedSaves = new Set<string>();
 
 	const withDecryptedFile: WithDecryptedFile = async (uri, open) => {
 		const key = uri.toString();
@@ -765,6 +769,9 @@ export function activate(context: vscode.ExtensionContext) {
 					continue;
 				}
 				try {
+					if (failedSaves.has(key)) {
+						continue;
+					}
 					const deletion = deleteDecryptedFile(entry.uri);
 					deleting.set(key, deletion);
 					await deletion;
@@ -867,9 +874,8 @@ export function activate(context: vscode.ExtensionContext) {
 				return;
 			}
 			if (document && !document.isUntitled) {
-				const fileFormat = getSupportedFileFormat(document.languageId, document.fileName);
-				if (fileFormat && !await fileExists(getDecryptedFileUri(document.uri)) && change === editorChange) {
-					await handleFile(document, fileFormat, withDecryptedFile);
+				if (!await fileExists(getDecryptedFileUri(document.uri)) && change === editorChange) {
+					await handleFile(document, withDecryptedFile);
 				}
 			}
 		} catch (error: unknown) {
@@ -904,10 +910,7 @@ export function activate(context: vscode.ExtensionContext) {
 		}
 		try {
 			debug('save document language', document.languageId);
-			const fileFormat = getSupportedFileFormat(document.languageId, document.fileName);
-			if (fileFormat) {
-				await handleSaveFile(document, fileFormat, withDecryptedFile);
-			}
+			await handleSaveFile(document, withDecryptedFile, failedSaves);
 		} catch (error: unknown) {
 			debug('Cannot encrypt file', document.fileName, error);
 			vscode.window.showErrorMessage(`Could not encrypt SOPS file ${document.fileName}: ${error instanceof Error ? error.message : error}`);
