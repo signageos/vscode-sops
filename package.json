@@ -55,6 +55,13 @@
 					"default": false,
 					"description": "enable/disable this extension to try encrypt files included in .sops.yaml path_regex when is not encrypted yet (default: false)"
 				},
+				"sops.format": {
+					"type": "string",
+					"scope": "resource",
+					"default": "auto",
+					"enum": ["auto", "json", "yaml", "dotenv", "ini", "binary"],
+					"description": "SOPS input/output format. Auto detects the filename first, then the language ID, and otherwise uses binary."
+				},
 				"sops.binPath": {
 					"type": "string",
 					"scope": "resource",

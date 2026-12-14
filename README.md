@@ -26,6 +26,7 @@ This extension works with binaries `sops / age / ...` installed via [aquaproj/aq
 ## Extension Settings
 * `sops.enable`: enable/disable this extension (default: true)
 * `sops.beta`: enable/disable beta release without reloading VSCode or enabling/disabling extensions (default: false)
+* `sops.format`: Override input/output format with `json`, `yaml`, `dotenv`, `ini`, or `binary` (default: `auto`). Auto prefers known filenames, then language IDs, then binary. Existing `.env.*` files encrypted by SOPS as binary stay binary; dotenv-encrypted files stay dotenv. JSONC/JSON5 language modes use SOPS JSON, not comment/JSON5 syntax; YAML language variants use YAML, properties use INI, and plain text uses binary.
 * `sops.binPath`: Path to SOPS binary (default: executables from `$PATH`)
 * `sops.configPath`: Path (absolute or relative) to the configuration for this extension (empty: defaults to `.sopsrc` in root of project) See [Config file](#config-file) section.
 * `sops.defaults.awsProfile`: Default AWS profile name which will be used for sops command `--aws-profile` (empty: defaults to environment variable `$AWS_PROFILE`)
