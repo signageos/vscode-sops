@@ -10,6 +10,7 @@ import * as crypto from 'crypto';
 import * as Debug from 'debug';
 import { TextEncoder, TextDecoder } from 'text-encoding';
 import { detectFileFormat, IFileFormat } from './fileFormat';
+import { expandHomeDir } from './homeDir';
 
 const DEBUG_NAMESPACE = '@signageos/vscode-sops';
 function enableDebug() {
@@ -67,7 +68,7 @@ const SOPS_CONFIG_FILENAME = '.sops.yaml';
 const DECRYPTED_PREFIX = '.decrypted~';
 const getSopsBinPath = () => {
 	const sopsPath: string | undefined = vscode.workspace.getConfiguration(CONFIG_BASE_SECTION).get(ConfigName.binPath);
-	return sopsPath ?? 'sops';
+	return expandHomeDir(sopsPath ?? 'sops');
 };
 
 // TODO wait til vscode provide proper way to get current extension name
@@ -559,6 +560,7 @@ async function getSopsGeneralOptions(fileUriToEncryptOrDecrypt: vscode.Uri) {
 	}
 
 	if (gcpCredentialsPath) {
+		gcpCredentialsPath = expandHomeDir(gcpCredentialsPath);
 		if (!path.isAbsolute(gcpCredentialsPath) && vscode.workspace.workspaceFolders) {
 			for (const workspaceFolder of vscode.workspace.workspaceFolders) {
 				const gcpCredentialsAbsPath = path.join(workspaceFolder.uri.path, gcpCredentialsPath);
@@ -573,6 +575,7 @@ async function getSopsGeneralOptions(fileUriToEncryptOrDecrypt: vscode.Uri) {
 	}
 
 	if (ageKeyFile) {
+		ageKeyFile = expandHomeDir(ageKeyFile);
 		if (!path.isAbsolute(ageKeyFile) && vscode.workspace.workspaceFolders) {
 			for (const workspaceFolder of vscode.workspace.workspaceFolders) {
 				const ageKeyFileAbsPath = path.join(workspaceFolder.uri.path, ageKeyFile);
@@ -614,9 +617,10 @@ async function getSopsGeneralOptions(fileUriToEncryptOrDecrypt: vscode.Uri) {
 async function getRunControl(): Promise<IRunControl> {
 	const possibleRCUris: vscode.Uri[] = [];
 
-	let rcPath = vscode.workspace.getConfiguration(CONFIG_BASE_SECTION).get(ConfigName.configPath);
+	let rcPath: string | undefined = vscode.workspace.getConfiguration(CONFIG_BASE_SECTION).get(ConfigName.configPath);
 	if (vscode.workspace.workspaceFolders) {
 		if (typeof rcPath === 'string') {
+			rcPath = expandHomeDir(rcPath);
 			for (const rootPath of vscode.workspace.workspaceFolders) {
 				if (rcPath.charAt(0) === '/') { // absolute path in rc file
 					possibleRCUris.push(rootPath.uri.with({ path: rcPath }));

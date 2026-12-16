@@ -6,6 +6,7 @@ Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how 
 
 ## [Unreleased]
 ### Fixed
+- Expand a leading `~` to the home directory in `sops.defaults.ageKeyFile`, `sops.defaults.gcpCredentialsPath`, `sops.binPath`, `sops.configPath` and the matching `.sopsrc` keys. Previously e.g. `~/.config/sops/age/keys.txt` was passed literally to `sops`, which could not find the key.
 - Clean up decrypted temporary files when the last editor tab closes on VS Code 1.67 and later, without mistaking non-text focus for tab closure. Earlier versions defer ambiguous cleanup until document disposal or an unrelated text switch.
 
 ## [0.9.4]
